@@ -1,12 +1,10 @@
 name: Deploy to GitHub Pages
 
+# Publishes exactly what is committed. Data is refreshed by hand (see CLAUDE.md → "Updating the
+# site"), committed, and pushed; nothing runs on a schedule.
 on:
   push:
     branches: [main]
-  # Rebuild on weekday evenings (UTC), after the ECB publishes the day's reference rates,
-  # so the bundled snapshot stays fresh even if nobody pushes.
-  schedule:
-    - cron: '23 17 * * 1-5'
   workflow_dispatch:
 
 permissions:
@@ -30,14 +28,6 @@ jobs:
           cache: npm
 
       - run: npm ci
-
-      # Refresh the bundled data. If a source is down, keep the committed snapshot.
-      - name: Refresh exchange-rate snapshot
-        run: npm run data:fx
-        continue-on-error: true
-      - name: Refresh inflation data
-        run: npm run data:inflation
-        continue-on-error: true
 
       - run: npm test
       - run: npm run build
