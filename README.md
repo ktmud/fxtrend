@@ -53,35 +53,27 @@ Currencies with no usable CPI (e.g. SDR, KPW) are tagged "no CPI" and shown as n
 Annual inflation averages are placed mid-year and interpolated geometrically, giving a smooth daily price index.
 WEO numbers for the current and next year are IMF estimates or projections.
 
-Refresh the snapshots (inflation needs `curl`):
+## Updating the data
+
+Nothing refreshes on a schedule. The data is updated by hand, usually by asking Claude Code in this repository to
+"update the site". [`CLAUDE.md`](CLAUDE.md) has the step-by-step procedure, which goes roughly:
 
 ```sh
-npm run data            # both (exchange rates incrementally)
-npm run data:fx         # append days newer than each currency's file
-npm run data:fx:full    # rebuild every currency's full history (~15 min; add --resume after an interruption)
-npm run data:inflation
+npm run data                                  # exchange rates (new days only) + IMF inflation (needs curl)
+npm run explain -- --prepare=/tmp/work.json   # flagged events still without a "Why" note, with Wikipedia excerpts
+# ...the session writes each answer from the excerpt only...
+npm run explain -- --apply=/tmp/work.json     # keeps an answer only if its quote is really in the article
+npm test && npm run build
 ```
+
+Then commit, push, and merge to `main`. `npm run data:fx:full` rebuilds every currency's full history
+(~15 min; add `--resume` after an interruption). With an Anthropic API key, `npm run explain` can instead ask
+Claude Haiku 5.5 directly.
 
 ## Deploying to GitHub Pages
 
-`.github/workflows/deploy.yml` builds and publishes the site on every push to `main`, on weekday evenings
-(to pick up new ECB rates), and on demand from the Actions tab. Each run refreshes both datasets before building,
-and keeps the committed copies if a source is down.
-
-`.github/workflows/refresh-inflation.yml` checks the IMF for new inflation figures each quarter (early February,
-May, August and November, after each World Economic Outlook release or update). It can also be started from the
-Actions tab. When the numbers changed, it runs the tests and opens or updates a pull request from
-`data/inflation-refresh`. For it to open PRs, enable **Settings → Actions → General → Workflow permissions →
-Allow GitHub Actions to create and approve pull requests**.
-
-`.github/workflows/explain-events.yml` (monthly, or on demand from the Actions tab) writes the "Why" summaries shown in
-chart notes. For each flagged event without one, `scripts/explain-events.ts` fetches the currency's Wikipedia article. It
-then asks Claude Haiku 5.5 to explain the event using only that text and to quote the supporting sentence. A summary is
-kept only if the quote is really in the article. Results go to `public/data/events/` through a PR for review. Events
-already handled are never sent again, so the first full run costs a few cents and later runs less. It needs an
-**`ANTHROPIC_API_KEY` repository secret** (Settings → Secrets and variables → Actions), plus the same "create pull
-requests" permission as the inflation job. Without the key the job skips with a warning. Try it locally with
-`npm run explain -- --dry-run`.
+`.github/workflows/deploy.yml` runs the tests, builds, and publishes exactly what is committed, on every push to
+`main` (or on demand from the Actions tab).
 
 One-time setup: in the repository go to **Settings → Pages → Build and deployment** and set **Source** to
 **GitHub Actions**. The site will be at `https://<owner>.github.io/<repo>/`. The build uses relative asset paths,
@@ -92,7 +84,7 @@ so it also works from any other static host.
 ```sh
 npm install
 npm run dev      # http://localhost:5173
-npm test         # unit tests for the inflation math
+npm test         # unit tests (inflation math, rate loading, anomaly detection, explanation checks)
 npm run build    # static site in dist/ (relative paths, can be hosted anywhere)
 ```
 

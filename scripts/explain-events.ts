@@ -12,9 +12,16 @@
  * Output: public/data/events/<CODE>.json + index.json, read by the app's chart notes.
  * Events already explained are never re-sent; "not found" ones are retried after RETRY_DAYS.
  *
- *   npm run explain -- --dry-run          # list what would be sent, no API calls to Anthropic
- *   npm run explain -- --only=IRR,ARS     # limit to some currencies
- *   ANTHROPIC_API_KEY=... npm run explain
+ * Two ways to do step 2:
+ *   In a Claude Code session (no API key; the normal way, see CLAUDE.md):
+ *     npm run explain -- --prepare=work.json   # events + Wikipedia excerpts, nothing written to the repo
+ *     ...fill in each event's "answer" in work.json, following "instructions" in the file...
+ *     npm run explain -- --apply=work.json     # quote check, then writes public/data/events/
+ *   With the Anthropic API:
+ *     ANTHROPIC_API_KEY=... npm run explain
+ *
+ *   --dry-run        list what would be done, write nothing
+ *   --only=IRR,ARS   limit to some currencies
  */
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import Anthropic from '@anthropic-ai/sdk'
@@ -38,7 +45,10 @@ const OUT = new URL('public/data/events/', root)
 const args = process.argv.slice(2)
 const DRY = args.includes('--dry-run')
 const ONLY = args.find((a) => a.startsWith('--only='))?.slice(7).toUpperCase().split(',').filter(Boolean)
-const SUMMARY = args.find((a) => a.startsWith('--summary='))?.slice(10) // markdown report for the PR body
+const SUMMARY = args.find((a) => a.startsWith('--summary='))?.slice(10) // markdown report for a PR body
+const PREPARE = args.find((a) => a.startsWith('--prepare='))?.slice(10)
+const APPLY = args.find((a) => a.startsWith('--apply='))?.slice(8)
+const SESSION_MODEL = 'claude (Claude Code session)'
 
 // ---------- types ----------
 interface Source {
@@ -65,6 +75,19 @@ interface EventsFile {
 
 const iso = (t: number) => new Date(t).toISOString().slice(0, 10)
 const readJson = async <T>(u: URL): Promise<T | null> => JSON.parse(await readFile(u, 'utf8').catch(() => 'null')) as T | null
+
+/** --prepare output / --apply input. */
+interface WorkFile {
+  instructions: string
+  tasks: {
+    code: string
+    currency: string
+    source: Source | null
+    /** The only text an answer may use; every quote must appear in it. */
+    excerpt: string
+    events: { key: string; description: string; answer: { found: boolean; explanation: string; quote: string } | null }[]
+  }[]
+}
 
 // ---------- detect events exactly as the app does ----------
 async function allAnomalies(): Promise<Map<string, Anomaly[]>> {
@@ -179,22 +202,24 @@ function describeEvent(a: Anomaly, code: string): string {
 }
 
 // ---------- main ----------
-async function main() {
-  const now = new Date().toISOString().slice(0, 10)
+interface Todo {
+  code: string
+  name: string
+  events: Anomaly[]
+  existing: EventsFile
+  source: Source | null
+  articleText: string
+  excerpt: string
+}
+
+/** Currencies with events that still need an explanation, with their Wikipedia text. */
+async function collect(): Promise<Todo[]> {
   const currencies = (await readJson<{ code: string; name: string }[]>(new URL('src/data/currencies.json', root)))!
   const names = new Map(currencies.map((c) => [c.code, c.name]))
-  const anomalies = await allAnomalies()
-  await mkdir(OUT, { recursive: true })
-
-  const client = DRY ? null : new Anthropic()
-  let tokensIn = 0
-  let tokensOut = 0
-  const report: string[] = []
-
-  for (const [code, events] of [...anomalies].sort(([a], [b]) => a.localeCompare(b))) {
+  const out: Todo[] = []
+  for (const [code, events] of [...(await allAnomalies())].sort(([a], [b]) => a.localeCompare(b))) {
     if (ONLY && !ONLY.includes(code)) continue
-    const file = new URL(`${code}.json`, OUT)
-    const existing = (await readJson<EventsFile>(file)) ?? { code, events: [] }
+    const existing = (await readJson<EventsFile>(new URL(`${code}.json`, OUT))) ?? { code, events: [] }
     const known = new Map(existing.events.map((e) => [e.key, e]))
     const stale = (e: Explanation) => e.status === 'not_found' && Date.now() - Date.parse(e.checkedAt) > RETRY_DAYS * 86_400_000
     const todo = events.filter((a) => {
@@ -202,86 +227,162 @@ async function main() {
       return !k || stale(k)
     })
     if (!todo.length) continue
-
-    const art = await article(names.get(code) ?? code)
+    const name = names.get(code) ?? code
+    const art = await article(name)
     const text = art ? excerpt(art.text, todo) : ''
     console.log(`${code}: ${todo.length} event(s), article ${art ? `"${art.source.title}"` : 'not found'}, excerpt ${text.length} chars`)
+    out.push({ code, name, events: todo, existing, source: art?.source ?? null, articleText: art?.text ?? '', excerpt: text })
+  }
+  return out
+}
 
-    const record = (a: Anomaly, r?: { explanation: string; quote: string }): Explanation => ({
-      key: anomalyKey(a),
+type Answer = { found: boolean; explanation: string; quote: string }
+
+/**
+ * Records answers for one currency: an explanation is kept only if it has a quote that appears in
+ * `evidence` (the article, or the excerpt the answer was written from). Writes <CODE>.json.
+ */
+async function record(t: Pick<Todo, 'code' | 'events' | 'existing' | 'source'>, answers: Map<string, Answer>, evidence: string, model: string, report: string[]) {
+  const now = new Date().toISOString().slice(0, 10)
+  const known = new Map(t.existing.events.map((e) => [e.key, e]))
+  for (const a of t.events) {
+    const key = anomalyKey(a)
+    const r = answers.get(key)
+    let ok = !!(r?.found && r.explanation.trim() && t.source)
+    if (ok && !quoteFound(r!.quote, evidence)) {
+      console.warn(`  ${key}: quote not in the article text, discarded`)
+      ok = false
+    }
+    const e: Explanation = {
+      key,
       kind: a.kind,
       start: iso(a.start),
       end: iso(a.end),
-      status: r ? 'explained' : 'not_found',
-      ...(r ? { explanation: r.explanation.trim(), quote: r.quote.trim(), source: art!.source, model: MODEL } : {}),
+      status: ok ? 'explained' : 'not_found',
+      ...(ok ? { explanation: r!.explanation.trim(), quote: r!.quote.trim(), source: t.source!, model } : {}),
       checkedAt: now,
-    })
-
-    let results: Explanation[]
-    if (DRY) continue
-    if (!art || !text) {
-      results = todo.map((a) => record(a)) // nothing relevant to ground on: no API call
-    } else {
-      const response = await client!.messages.parse({
-        model: MODEL,
-        max_tokens: 4000,
-        output_config: { effort: 'low', format: zodOutputFormat(Result) },
-        system: SYSTEM,
-        messages: [
-          {
-            role: 'user',
-            content:
-              `Currency: ${names.get(code) ?? code} (${code})\n\n<article title="${art.source.title}">\n${text}\n</article>\n\n` +
-              `Events:\n${todo.map((a) => `- key "${anomalyKey(a)}": ${describeEvent(a, code)}`).join('\n')}`,
-          },
-        ],
-      })
-      tokensIn += response.usage.input_tokens
-      tokensOut += response.usage.output_tokens
-      if (response.stop_reason === 'refusal' || response.stop_reason === 'max_tokens' || !response.parsed_output) {
-        console.warn(`  skipped: ${response.stop_reason}`) // leave unrecorded, retried next run
-        continue
-      }
-      const byKey = new Map(response.parsed_output.events.map((e) => [e.key, e]))
-      results = todo.map((a) => {
-        const r = byKey.get(anomalyKey(a))
-        if (!r?.found || !r.explanation.trim()) return record(a)
-        if (!quoteFound(r.quote, art.text)) {
-          console.warn(`  ${anomalyKey(a)}: quote not in article, discarded`)
-          return record(a)
-        }
-        return record(a, r)
-      })
     }
-
-    for (const r of results) known.set(r.key, r)
-    const merged = [...known.values()].sort((a, b) => a.start.localeCompare(b.start))
-    await writeFile(file, JSON.stringify({ code, events: merged }, null, 1) + '\n')
-    for (const r of results) {
-      console.log(`  ${r.key}: ${r.status === 'explained' ? r.explanation : 'no explanation found'}`)
-      report.push(
-        r.status === 'explained'
-          ? `| ${code} | ${r.key} | ${r.explanation} | [${r.source!.title}](${r.source!.url}?oldid=${r.source!.revision}) |`
-          : `| ${code} | ${r.key} | _no explanation found_ | |`,
-      )
-    }
-  }
-
-  // index of currencies that have notes, so the app doesn't request missing files
-  const codes = (await readdir(OUT)).filter((f) => f !== 'index.json' && f.endsWith('.json')).map((f) => f.slice(0, -5)).sort()
-  if (!DRY) await writeFile(new URL('index.json', OUT), JSON.stringify({ codes }) + '\n')
-
-  const cost = (tokensIn * PRICE_IN + tokensOut * PRICE_OUT) / 1e6
-  console.log(`\nTokens: ${tokensIn} in, ${tokensOut} out (≈ $${cost.toFixed(4)} at list price)`)
-  if (SUMMARY && report.length) {
-    await writeFile(
-      SUMMARY,
-      `Explanations for chart notes, written by ${MODEL} from each currency's Wikipedia article. ` +
-        `Every explanation's supporting quote was checked against the article text. Please review before merging.\n\n` +
-        `| Currency | Event | Explanation | Source |\n|---|---|---|---|\n${report.join('\n')}\n\n` +
-        `Tokens: ${tokensIn} in, ${tokensOut} out (≈ $${cost.toFixed(4)}).\n`,
+    known.set(key, e)
+    console.log(`  ${key}: ${ok ? e.explanation : 'no explanation found'}`)
+    report.push(
+      ok
+        ? `| ${t.code} | ${key} | ${e.explanation} | [${e.source!.title}](${e.source!.url}?oldid=${e.source!.revision}) |`
+        : `| ${t.code} | ${key} | _no explanation found_ | |`,
     )
   }
+  const merged = [...known.values()].sort((a, b) => a.start.localeCompare(b.start))
+  await writeFile(new URL(`${t.code}.json`, OUT), JSON.stringify({ code: t.code, events: merged }, null, 1) + '\n')
+}
+
+async function writeIndex() {
+  const codes = (await readdir(OUT)).filter((f) => f !== 'index.json' && f.endsWith('.json')).map((f) => f.slice(0, -5)).sort()
+  await writeFile(new URL('index.json', OUT), JSON.stringify({ codes }) + '\n')
+}
+
+async function writeSummary(report: string[], model: string, extra = '') {
+  if (!SUMMARY || !report.length) return
+  await writeFile(
+    SUMMARY,
+    `Explanations for chart notes, written by ${model} from each currency's Wikipedia article. ` +
+      `Every explanation's supporting quote was checked against the article text. Please review before merging.\n\n` +
+      `| Currency | Event | Explanation | Source |\n|---|---|---|---|\n${report.join('\n')}\n${extra}`,
+  )
+}
+
+const WORK_INSTRUCTIONS =
+  SYSTEM +
+  `\n\nFill in "answer" for every event as {"found": boolean, "explanation": string, "quote": string}. ` +
+  `The excerpt is the only allowed evidence. Leave answer null to skip an event (it is retried next time). ` +
+  `Then run: npm run explain -- --apply=<this file>`
+
+/** --prepare: write the work file; nothing in the repo changes. */
+async function prepare(file: string) {
+  const tasks = await collect()
+  const work: WorkFile = {
+    instructions: WORK_INSTRUCTIONS,
+    tasks: tasks.map((t) => ({
+      code: t.code,
+      currency: t.name,
+      source: t.source,
+      excerpt: t.excerpt,
+      events: t.events.map((a) => ({ key: anomalyKey(a), description: describeEvent(a, t.code), answer: null })),
+    })),
+  }
+  if (!DRY) await writeFile(file, JSON.stringify(work, null, 1) + '\n')
+  const n = work.tasks.reduce((s, t) => s + t.events.length, 0)
+  const empty = work.tasks.filter((t) => !t.excerpt).length
+  console.log(`\n${DRY ? 'Would write' : 'Wrote'} ${file}: ${n} event(s) in ${work.tasks.length} currencies (${empty} with no relevant article text).`)
+}
+
+/** --apply: check and record answers from a filled-in work file. */
+async function apply(file: string) {
+  const work = JSON.parse(await readFile(file, 'utf8')) as WorkFile
+  const anomalies = await allAnomalies()
+  await mkdir(OUT, { recursive: true })
+  const report: string[] = []
+  for (const task of work.tasks) {
+    const answered = task.events.filter((e) => e.answer)
+    if (!answered.length && task.excerpt) continue // nothing filled in: leave for next time
+    const byKey = new Map((anomalies.get(task.code) ?? []).map((a) => [anomalyKey(a), a]))
+    // With no relevant text there's nothing to ground on: record every event as not found.
+    const events = (task.excerpt ? answered : task.events).map((e) => byKey.get(e.key)).filter((a): a is Anomaly => !!a)
+    const existing = (await readJson<EventsFile>(new URL(`${task.code}.json`, OUT))) ?? { code: task.code, events: [] }
+    const answers = new Map(answered.map((e) => [e.key, e.answer!]))
+    console.log(`${task.code}:`)
+    if (!DRY) await record({ code: task.code, events, existing, source: task.source }, answers, task.excerpt, SESSION_MODEL, report)
+  }
+  if (!DRY) {
+    await writeIndex()
+    await writeSummary(report, SESSION_MODEL)
+  }
+}
+
+/** Default: ask Claude Haiku through the API (needs ANTHROPIC_API_KEY). */
+async function viaApi() {
+  const tasks = await collect()
+  if (DRY) return
+  await mkdir(OUT, { recursive: true })
+  const client = new Anthropic()
+  let tokensIn = 0
+  let tokensOut = 0
+  const report: string[] = []
+  for (const t of tasks) {
+    if (!t.source || !t.excerpt) {
+      await record(t, new Map(), '', MODEL, report) // nothing relevant to ground on: no API call
+      continue
+    }
+    const response = await client.messages.parse({
+      model: MODEL,
+      max_tokens: 4000,
+      output_config: { effort: 'low', format: zodOutputFormat(Result) },
+      system: SYSTEM,
+      messages: [
+        {
+          role: 'user',
+          content:
+            `Currency: ${t.name} (${t.code})\n\n<article title="${t.source.title}">\n${t.excerpt}\n</article>\n\n` +
+            `Events:\n${t.events.map((a) => `- key "${anomalyKey(a)}": ${describeEvent(a, t.code)}`).join('\n')}`,
+        },
+      ],
+    })
+    tokensIn += response.usage.input_tokens
+    tokensOut += response.usage.output_tokens
+    if (response.stop_reason === 'refusal' || response.stop_reason === 'max_tokens' || !response.parsed_output) {
+      console.warn(`  skipped: ${response.stop_reason}`) // leave unrecorded, retried next run
+      continue
+    }
+    await record(t, new Map(response.parsed_output.events.map((e) => [e.key, e])), t.articleText, MODEL, report)
+  }
+  await writeIndex()
+  const cost = (tokensIn * PRICE_IN + tokensOut * PRICE_OUT) / 1e6
+  console.log(`\nTokens: ${tokensIn} in, ${tokensOut} out (≈ $${cost.toFixed(4)} at list price)`)
+  await writeSummary(report, MODEL, `\nTokens: ${tokensIn} in, ${tokensOut} out (≈ $${cost.toFixed(4)}).\n`)
+}
+
+async function main() {
+  if (PREPARE) await prepare(PREPARE)
+  else if (APPLY) await apply(APPLY)
+  else await viaApi()
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) await main()
